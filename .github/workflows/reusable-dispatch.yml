@@ -63,7 +63,7 @@ jobs:
           fi
           rm -f resp.json
 
-          line="| $CASE | ${wf##*/} | $ev | $ref | $LEVEL | $REPOS | $code | $result | $detail |"
+          wfn=${wf%@*}; line="| $CASE | ${wfn##*/} | $ev | $ref | $LEVEL | $REPOS | $code | $result | $detail |"
           echo "$line"
           {
             echo "| Case | Workflow | Event | Ref | Level | Repos | HTTP | Result | Error |"
