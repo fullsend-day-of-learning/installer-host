@@ -1,0 +1,72 @@
+# Experiment 0033 stand-in for fullsend's reusable apply workflow.
+# It only asks the mint for an installer token and records the answer.
+# A token that the mint issues is masked and revoked at once.
+name: reusable-repos-apply (test)
+
+on:
+  workflow_call:
+    inputs:
+      mint_url:
+        type: string
+        required: true
+      level:
+        type: string
+        required: true
+      repos:
+        description: JSON list of repository names, for example ["installer-target"]
+        type: string
+        required: true
+      case:
+        type: string
+        required: true
+
+permissions:
+  id-token: write
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Request an installer token
+        env:
+          MINT_URL: ${{ inputs.mint_url }}
+          LEVEL: ${{ inputs.level }}
+          REPOS: ${{ inputs.repos }}
+          CASE: ${{ inputs.case }}
+        run: |
+          set -euo pipefail
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=fullsend-mint" | jq -r .value)
+          echo "::add-mask::$oidc"
+          p=$(echo "$oidc" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+          claims=$(echo "$p" | base64 -d 2>/dev/null || true)
+          wf=$(echo "$claims" | jq -r .job_workflow_ref 2>/dev/null || echo "?")
+          ev=$(echo "$claims" | jq -r .event_name 2>/dev/null || echo "?")
+          ref=$(echo "$claims" | jq -r .ref 2>/dev/null || echo "?")
+
+          body=$(jq -nc --arg l "$LEVEL" --argjson r "$REPOS" '{role:"installer",level:$l,repos:$r}')
+          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST "$MINT_URL/v1/token" \
+            -H "Authorization: Bearer $oidc" -H 'Content-Type: application/json' -d "$body" || echo 000)
+          if [ "$code" = "200" ]; then
+            tok=$(jq -r .token resp.json)
+            echo "::add-mask::$tok"
+            curl -sS -o /dev/null -X DELETE https://api.github.com/installation/token \
+              -H "Authorization: Bearer $tok" -H 'Accept: application/vnd.github+json' || true
+            result="ISSUED (revoked)"
+            detail=""
+          else
+            result="REFUSED"
+            detail=$(jq -r '.error // empty' resp.json 2>/dev/null || true)
+          fi
+          rm -f resp.json
+
+          line="| $CASE | ${wf##*/} | $ev | $ref | $LEVEL | $REPOS | $code | $result | $detail |"
+          echo "$line"
+          {
+            echo "| Case | Workflow | Event | Ref | Level | Repos | HTTP | Result | Error |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+            echo "$line"
+          } >> "$GITHUB_STEP_SUMMARY"
