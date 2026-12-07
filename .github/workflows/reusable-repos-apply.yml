@@ -19,12 +19,99 @@ on:
       case:
         type: string
         required: true
+      mode:
+        description: probe (H1, request and revoke) or apply (H2, run repos install)
+        type: string
+        default: probe
+      cli_version:
+        type: string
+        default: v0.58.0
 
 permissions:
   id-token: write
 
 jobs:
+  apply:
+    if: inputs.mode == 'apply'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the fullsend CLI
+        env:
+          V: ${{ inputs.cli_version }}
+        run: |
+          set -euo pipefail
+          asset="fullsend_${V#v}_linux_amd64.tar.gz"
+          curl -sSfL -o "/tmp/$asset" "https://github.com/fullsend-ai/fullsend/releases/download/$V/$asset"
+          mkdir -p /tmp/fullsend-bin && tar -xzf "/tmp/$asset" -C /tmp/fullsend-bin fullsend
+          echo /tmp/fullsend-bin >> "$GITHUB_PATH"
+          /tmp/fullsend-bin/fullsend --version || true
+      - name: Apply repos.yaml under an installer/write token
+        env:
+          MINT_URL: ${{ inputs.mint_url }}
+          LEVEL: ${{ inputs.level }}
+          REPOS: ${{ inputs.repos }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          sum() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=fullsend-mint" | jq -r .value)
+          echo "::add-mask::$oidc"
+          body=$(jq -nc --arg l "$LEVEL" --argjson r "$REPOS" '{role:"installer",level:$l,repos:$r}')
+          code=$(curl -sS -o /tmp/mint.json -w '%{http_code}' -X POST "$MINT_URL/v1/token" \
+            -H "Authorization: Bearer $oidc" -H 'Content-Type: application/json' -d "$body" || echo 000)
+          sum "## H2: repos install under installer/$LEVEL"
+          sum "- Mint: HTTP $code"
+          if [ "$code" != "200" ]; then
+            sum "- Mint error: $(jq -r '.error // empty' /tmp/mint.json)"
+            exit 1
+          fi
+          tok=$(jq -r .token /tmp/mint.json); rm -f /tmp/mint.json
+          echo "::add-mask::$tok"
+          # shellcheck disable=SC2329 # called by the EXIT trap
+          revoke() {
+            curl -sS -o /dev/null -X DELETE https://api.github.com/installation/token \
+              -H "Authorization: Bearer $tok" -H 'Accept: application/vnd.github+json' || true
+          }
+          trap revoke EXIT
+
+          # Fake placeholder, not a credential: inference is out of scope for H2.
+          fake_key="sk-fake-experiment-0033-not-a-real-key"
+          echo "::add-mask::$fake_key"
+
+          names() {
+            GH_TOKEN="$tok" gh api "repos/$REPO/actions/$1" --jq "[.$1[].name] | join(\", \")" 2>&1
+          }
+          sum "- Variables before: $(names variables)"
+          sum "- Secrets before: $(names secrets)"
+
+          GH_TOKEN="$tok" fullsend repos install "$REPO" -f repos.yaml \
+            --openai-api-key "$fake_key" 2>&1 | tee /tmp/install.log
+          rc=${PIPESTATUS[0]}
+
+          sum "- repos install exit code: $rc"
+          sum "- Variables after: $(names variables)"
+          sum "- Secrets after: $(names secrets)"
+          sum "- Open pull requests: $(GH_TOKEN="$tok" gh pr list --repo "$REPO" --json number,title,headRefName --jq '[.[] | "#\(.number) \(.headRefName): \(.title)"] | join("; ")' 2>&1)"
+          sum ""
+          sum "### Change to repos.yaml in the job workspace"
+          sum '```diff'
+          git diff -- repos.yaml >> "$GITHUB_STEP_SUMMARY" || true
+          sum '```'
+          sum "### repos install output"
+          sum '```'
+          sed -e 's/\x1b\[[0-9;]*m//g' /tmp/install.log | tail -150 >> "$GITHUB_STEP_SUMMARY"
+          sum '```'
+          exit "$rc"
+
   request:
+    if: inputs.mode != 'apply'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
