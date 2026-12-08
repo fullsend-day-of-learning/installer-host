@@ -26,6 +26,10 @@ on:
       cli_version:
         type: string
         default: v0.58.0
+      writeback:
+        description: H3. Open a pull request with the repos.yaml changes from install.
+        type: boolean
+        default: false
 
 permissions:
   id-token: write
@@ -52,11 +56,17 @@ jobs:
           echo /tmp/fullsend-bin >> "$GITHUB_PATH"
           /tmp/fullsend-bin/fullsend --version || true
       - name: Apply repos.yaml under an installer/write token
+        id: apply
         env:
           MINT_URL: ${{ inputs.mint_url }}
           LEVEL: ${{ inputs.level }}
           REPOS: ${{ inputs.repos }}
           REPO: ${{ github.repository }}
+          CASE: ${{ inputs.case }}
+          WRITEBACK: ${{ inputs.writeback }}
+          BASE_SHA: ${{ github.sha }}
+          BASE_REF: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
           sum() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
@@ -66,7 +76,7 @@ jobs:
           body=$(jq -nc --arg l "$LEVEL" --argjson r "$REPOS" '{role:"installer",level:$l,repos:$r}')
           code=$(curl -sS -o /tmp/mint.json -w '%{http_code}' -X POST "$MINT_URL/v1/token" \
             -H "Authorization: Bearer $oidc" -H 'Content-Type: application/json' -d "$body" || echo 000)
-          sum "## H2: repos install under installer/$LEVEL"
+          sum "## $CASE: repos install under installer/$LEVEL"
           sum "- Mint: HTTP $code"
           if [ "$code" != "200" ]; then
             sum "- Mint error: $(jq -r '.error // empty' /tmp/mint.json)"
@@ -108,7 +118,50 @@ jobs:
           sum '```'
           sed -e 's/\x1b\[[0-9;]*m//g' /tmp/install.log | tail -150 >> "$GITHUB_STEP_SUMMARY"
           sum '```'
+
+          # H3: the write-back pull request (ADR 0101, Finding 4).
+          cp repos.yaml "$RUNNER_TEMP/repos.yaml"
+          sum ""
+          sum "### Write-back"
+          if git diff --quiet -- repos.yaml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            sum "- repos.yaml unchanged by install. No write-back pull request."
+          elif [ "$WRITEBACK" != "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            sum "- repos.yaml changed by install. Write-back is off for this run."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            br=fullsend/repos-yaml-writeback
+            api() { GH_TOKEN="$tok" gh api "$@"; }
+            # Start the branch at the commit that this run applied.
+            if api "repos/$REPO/git/ref/heads/$br" >/dev/null 2>&1; then
+              api -X PATCH "repos/$REPO/git/refs/heads/$br" -f sha="$BASE_SHA" -F force=true >/dev/null
+            else
+              api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$br" -f sha="$BASE_SHA" >/dev/null
+            fi
+            blob=$(api "repos/$REPO/contents/repos.yaml?ref=$br" --jq .sha)
+            commit=$(api -X PUT "repos/$REPO/contents/repos.yaml" \
+              -f message="chore: write back repos.yaml changes from install" \
+              -f content="$(base64 -w0 repos.yaml)" -f sha="$blob" -f branch="$br" --jq .commit.sha 2>&1)
+            sum "- Commit on $br: $commit"
+            pr=$(GH_TOKEN="$tok" gh pr list --repo "$REPO" --head "$br" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$pr" ]; then
+              sum "- Pull request #$pr updated."
+            else
+              out=$(GH_TOKEN="$tok" gh pr create --repo "$REPO" --head "$br" --base "$BASE_REF" \
+                --title "chore: write back repos.yaml changes from install" \
+                --body "repos install changed repos.yaml in apply run $RUN_URL. Merge this pull request, or the next apply fails (ADR 0101, Finding 4). The file is also a run artifact." 2>&1)
+              sum "- Pull request: $out"
+            fi
+          fi
           exit "$rc"
+
+      - name: Keep repos.yaml as a run artifact
+        if: always() && steps.apply.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: repos-yaml
+          path: ${{ runner.temp }}/repos.yaml
 
   request:
     if: inputs.mode != 'apply'
