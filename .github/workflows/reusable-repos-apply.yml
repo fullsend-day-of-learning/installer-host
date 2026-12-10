@@ -20,9 +20,13 @@ on:
         type: string
         required: true
       mode:
-        description: probe (H1, request and revoke) or apply (H2, run repos install)
+        description: probe (H1), apply (H2, H3), dryrun or status (H6)
         type: string
         default: probe
+      supply_key:
+        description: H6. Pass the placeholder inference key to repos install.
+        type: boolean
+        default: true
       cli_version:
         type: string
         default: v0.58.0
@@ -64,6 +68,7 @@ jobs:
           REPO: ${{ github.repository }}
           CASE: ${{ inputs.case }}
           WRITEBACK: ${{ inputs.writeback }}
+          SUPPLY_KEY: ${{ inputs.supply_key }}
           BASE_SHA: ${{ github.sha }}
           BASE_REF: ${{ github.ref_name }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -101,8 +106,11 @@ jobs:
           sum "- Variables before: $(names variables)"
           sum "- Secrets before: $(names secrets)"
 
+          keyargs=()
+          if [ "$SUPPLY_KEY" = "true" ]; then keyargs=(--openai-api-key "$fake_key"); fi
+          sum "- Inference key supplied: $SUPPLY_KEY"
           GH_TOKEN="$tok" fullsend repos install "$REPO" -f repos.yaml \
-            --openai-api-key "$fake_key" 2>&1 | tee /tmp/install.log
+            "${keyargs[@]}" 2>&1 | tee /tmp/install.log
           rc=${PIPESTATUS[0]}
 
           sum "- repos install exit code: $rc"
@@ -163,8 +171,108 @@ jobs:
           name: repos-yaml
           path: ${{ runner.temp }}/repos.yaml
 
+  check:
+    if: inputs.mode == 'dryrun' || inputs.mode == 'status'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the fullsend CLI
+        env:
+          V: ${{ inputs.cli_version }}
+        run: |
+          set -euo pipefail
+          asset="fullsend_${V#v}_linux_amd64.tar.gz"
+          curl -sSfL -o "/tmp/$asset" "https://github.com/fullsend-ai/fullsend/releases/download/$V/$asset"
+          mkdir -p /tmp/fullsend-bin && tar -xzf "/tmp/$asset" -C /tmp/fullsend-bin fullsend
+          echo /tmp/fullsend-bin >> "$GITHUB_PATH"
+      - name: Run the check under an installer token
+        env:
+          MINT_URL: ${{ inputs.mint_url }}
+          LEVEL: ${{ inputs.level }}
+          REPOS: ${{ inputs.repos }}
+          REPO: ${{ github.repository }}
+          CASE: ${{ inputs.case }}
+          MODE: ${{ inputs.mode }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          sum() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          sum "## $CASE: $MODE under installer/$LEVEL"
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=fullsend-mint" | jq -r .value)
+          echo "::add-mask::$oidc"
+          body=$(jq -nc --arg l "$LEVEL" --argjson r "$REPOS" '{role:"installer",level:$l,repos:$r}')
+          code=$(curl -sS -o /tmp/mint.json -w '%{http_code}' -X POST "$MINT_URL/v1/token" \
+            -H "Authorization: Bearer $oidc" -H 'Content-Type: application/json' -d "$body" || echo 000)
+          sum "- Mint: HTTP $code"
+          if [ "$code" != "200" ]; then
+            sum "- Mint error: $(jq -r '.error // empty' /tmp/mint.json)"
+            exit 1
+          fi
+          tok=$(jq -r .token /tmp/mint.json); rm -f /tmp/mint.json
+          echo "::add-mask::$tok"
+          # shellcheck disable=SC2329 # called by the EXIT trap
+          revoke() {
+            curl -sS -o /dev/null -X DELETE https://api.github.com/installation/token \
+              -H "Authorization: Bearer $tok" -H 'Accept: application/vnd.github+json' || true
+          }
+          trap revoke EXIT
+
+          cp repos.yaml /tmp/repos.before
+          if [ "$MODE" = "dryrun" ]; then
+            GH_TOKEN="$tok" fullsend repos install "$REPO" -f repos.yaml --dry-run 2>&1 | tee /tmp/out.log
+          else
+            GH_TOKEN="$tok" fullsend repos status "$REPO" -f repos.yaml 2>&1 | tee /tmp/out.log
+          fi
+          rc=${PIPESTATUS[0]}
+          sed -i -e 's/\x1b\[[0-9;]*m//g' /tmp/out.log
+          sum "- Exit code: $rc"
+          sum "- repos.yaml changed: $(cmp -s /tmp/repos.before repos.yaml && echo no || echo yes)"
+          sum "- Lines with 403 or 'not accessible': $(grep -ciE '403|not accessible|forbidden' /tmp/out.log)"
+          sum '```'
+          grep -iE '403|not accessible|forbidden|permission' /tmp/out.log | head -20 >> "$GITHUB_STEP_SUMMARY"
+          sum '```'
+          sum "### Output"
+          sum '```'
+          tail -120 /tmp/out.log >> "$GITHUB_STEP_SUMMARY"
+          sum '```'
+
+          # Report with the job's own GITHUB_TOKEN, not the installer token.
+          report=/tmp/report.md
+          {
+            echo "**fullsend $MODE** (installer/$LEVEL, exit $rc) — [run]($RUN_URL)"
+            echo
+            echo '```'
+            tail -60 /tmp/out.log
+            echo '```'
+          } > "$report"
+          if [ "$MODE" = "dryrun" ] && [ -n "$PR" ]; then
+            out=$(GH_TOKEN="$JOB_TOKEN" gh pr comment "$PR" --repo "$REPO" --body-file "$report" 2>&1)
+            sum "- PR comment with GITHUB_TOKEN: $out"
+          elif [ "$MODE" = "status" ] && [ "$rc" != "0" ]; then
+            title="fullsend drift: repos status reports differences"
+            num=$(GH_TOKEN="$JOB_TOKEN" gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty' 2>&1)
+            if [ -n "$num" ] && [ "$num" -eq "$num" ] 2>/dev/null; then
+              out=$(GH_TOKEN="$JOB_TOKEN" gh issue comment "$num" --repo "$REPO" --body-file "$report" 2>&1)
+              sum "- Drift issue #$num updated with GITHUB_TOKEN: $out"
+            else
+              out=$(GH_TOKEN="$JOB_TOKEN" gh issue create --repo "$REPO" --title "$title" --body-file "$report" 2>&1)
+              sum "- Drift issue with GITHUB_TOKEN: $out"
+            fi
+          fi
+          exit 0
+
   request:
-    if: inputs.mode != 'apply'
+    if: inputs.mode != 'apply' && inputs.mode != 'dryrun' && inputs.mode != 'status'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
