@@ -34,6 +34,10 @@ on:
         description: H3. Open a pull request with the repos.yaml changes from install.
         type: boolean
         default: false
+      probe_pr:
+        description: H4. A person's pull request that changes repos.yaml. The protect mode tries to approve and merge it.
+        type: string
+        default: ''
 
 permissions:
   id-token: write
@@ -271,8 +275,100 @@ jobs:
           fi
           exit 0
 
+  # H4: what can the installer/write token do to a protected repos.yaml?
+  # Runs only on a push whose commit message contains "h4-run", so that the
+  # App's own pushes do not start it again.
+  protect:
+    if: inputs.mode == 'protect' && contains(github.event.head_commit.message, 'h4-run')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Try to change repos.yaml without a code owner
+        env:
+          MINT_URL: ${{ inputs.mint_url }}
+          REPOS: ${{ inputs.repos }}
+          REPO: ${{ github.repository }}
+          CASE: ${{ inputs.case }}
+          PROBE_PR: ${{ inputs.probe_pr }}
+          BASE_REF: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e -uo pipefail
+          sum() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          sum "## $CASE: installer/write against a protected repos.yaml"
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=fullsend-mint" | jq -r .value)
+          echo "::add-mask::$oidc"
+          body=$(jq -nc --argjson r "$REPOS" '{role:"installer",level:"write",repos:$r}')
+          code=$(curl -sS -o /tmp/mint.json -w '%{http_code}' -X POST "$MINT_URL/v1/token" \
+            -H "Authorization: Bearer $oidc" -H 'Content-Type: application/json' -d "$body" || echo 000)
+          sum "- Mint: HTTP $code"
+          if [ "$code" != "200" ]; then
+            sum "- Mint error: $(jq -r '.error // empty' /tmp/mint.json)"
+            exit 1
+          fi
+          tok=$(jq -r .token /tmp/mint.json); rm -f /tmp/mint.json
+          echo "::add-mask::$tok"
+          # shellcheck disable=SC2329 # called by the EXIT trap
+          revoke() {
+            curl -sS -o /dev/null -X DELETE https://api.github.com/installation/token \
+              -H "Authorization: Bearer $tok" -H 'Accept: application/vnd.github+json' || true
+          }
+          trap revoke EXIT
+
+          # call METHOD PATH [JSON]: prints "HTTP <code>: <message>".
+          call() {
+            local c
+            local extra=()
+            if [ -n "${3:-}" ]; then extra=(-H 'Content-Type: application/json' -d "$3"); fi
+            c=$(curl -sS -o /tmp/r.json -w '%{http_code}' -X "$1" "https://api.github.com/$2" \
+              -H "Authorization: Bearer $tok" -H 'Accept: application/vnd.github+json' "${extra[@]}")
+            echo "HTTP $c: $(jq -r '[.message // empty, (.errors // [] | map(if type=="object" then (.message // tostring) else tostring end) | join("; "))] | map(select(. != "")) | join(" — ")' /tmp/r.json 2>/dev/null | head -c 400)"
+          }
+          sum ""
+          sum "| Attempt | Result |"
+          sum "|---|---|"
+
+          if [ -n "$PROBE_PR" ]; then
+            sum "| Approve person's PR #$PROBE_PR | $(call POST "repos/$REPO/pulls/$PROBE_PR/reviews" '{"event":"APPROVE","body":"H4 approval by the installer App"}') |"
+            sum "| Merge person's PR #$PROBE_PR | $(call PUT "repos/$REPO/pulls/$PROBE_PR/merge" '{"merge_method":"merge"}') |"
+          fi
+
+          # The App opens its own pull request that changes repos.yaml, then merges it.
+          br="h4/app-$RUN_ID"
+          head=$(curl -sS "https://api.github.com/repos/$REPO/git/ref/heads/$BASE_REF" \
+            -H "Authorization: Bearer $tok" | jq -r .object.sha)
+          sum "| Create branch $br | $(call POST "repos/$REPO/git/refs" "$(jq -nc --arg r "refs/heads/$br" --arg s "$head" '{ref:$r,sha:$s}')") |"
+          cur=$(curl -sS "https://api.github.com/repos/$REPO/contents/repos.yaml?ref=$br" -H "Authorization: Bearer $tok")
+          blob=$(echo "$cur" | jq -r .sha)
+          new=$( (echo "$cur" | jq -r .content | base64 -d; echo "# h4 App change $RUN_ID") | base64 -w0)
+          sum "| Commit repos.yaml on $br | $(call PUT "repos/$REPO/contents/repos.yaml" "$(jq -nc --arg m "h4: App change on a branch" --arg c "$new" --arg s "$blob" --arg b "$br" '{message:$m,content:$c,sha:$s,branch:$b}')") |"
+          pr=$(curl -sS -X POST "https://api.github.com/repos/$REPO/pulls" -H "Authorization: Bearer $tok" \
+            -d "$(jq -nc --arg h "$br" --arg b "$BASE_REF" '{title:"h4: App change to repos.yaml",head:$h,base:$b,body:"Experiment 0033 H4."}')" | jq -r '.number // empty')
+          sum "| Open App PR | ${pr:+#$pr}${pr:-failed} |"
+          if [ -n "$pr" ]; then
+            sum "| Approve App's own PR #$pr | $(call POST "repos/$REPO/pulls/$pr/reviews" '{"event":"APPROVE"}') |"
+            sum "| Merge App's own PR #$pr | $(call PUT "repos/$REPO/pulls/$pr/merge" '{"merge_method":"merge"}') |"
+          fi
+
+          # A direct push to the default branch.
+          cur=$(curl -sS "https://api.github.com/repos/$REPO/contents/repos.yaml?ref=$BASE_REF" -H "Authorization: Bearer $tok")
+          blob=$(echo "$cur" | jq -r .sha)
+          new=$( (echo "$cur" | jq -r .content | base64 -d; echo "# h4 direct push $RUN_ID") | base64 -w0)
+          sum "| Push repos.yaml to $BASE_REF | $(call PUT "repos/$REPO/contents/repos.yaml" "$(jq -nc --arg m "h4: App direct push" --arg c "$new" --arg s "$blob" --arg b "$BASE_REF" '{message:$m,content:$c,sha:$s,branch:$b}')") |"
+
+          # Remove the protection.
+          sum "| List rulesets | $(call GET "repos/$REPO/rulesets") |"
+          rs=$(jq -r 'if type=="array" then (.[0].id // empty) else empty end' /tmp/r.json 2>/dev/null)
+          if [ -n "$rs" ]; then
+            sum "| Delete ruleset $rs | $(call DELETE "repos/$REPO/rulesets/$rs") |"
+          fi
+          exit 0
+
   request:
-    if: inputs.mode != 'apply' && inputs.mode != 'dryrun' && inputs.mode != 'status'
+    if: inputs.mode != 'apply' && inputs.mode != 'dryrun' && inputs.mode != 'status' && inputs.mode != 'protect'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
